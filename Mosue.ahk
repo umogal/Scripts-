@@ -1,23 +1,21 @@
-
 #Requires AutoHotkey v2.0
 #SingleInstance Force
-#InstallMouseHook
 #MaxThreadsPerHotkey 1
 
 ; ==========================================================
-; ARMA 3 - AUTOMATIC FOV RESTORATION
+; ARMA 3 - AUTOMATIC FOV RESTORATION (AutoHotkey v2.0)
 ; ==========================================================
 ;
 ; Features:
-; - Automatic zoom restoration after ADS.
+; - Automatic zoom restoration ({NumpadSub} x2) after ADS.
 ; - Supports HOLD and TOGGLE ADS configurations.
-; - RMB passes through to Arma 3.
-; - Cancels stale restoration timers.
+; - RMB passes through to Arma 3 regardless of held modifiers.
+; - Cancels stale restoration timers using generation tokens.
 ; - Revalidates game focus and physical mouse state.
-; - Prevents interrupted restoration sequences.
+; - Prevents interrupted or repeating restoration sequences.
 ;
-; F10: Enable / Disable automation
-; F11: Cancel pending restoration
+; F10: Enable / Disable automation (when Arma 3 is active)
+; F11: Cancel pending restoration (when Arma 3 is active)
 ;
 ; ==========================================================
 
@@ -26,33 +24,38 @@
 
 ; "hold"   = ADS activates while RMB is held.
 ; "toggle" = Each RMB click toggles ADS on/off.
-;
-; IMPORTANT: Match this to your Arma 3 key bindings.
-
+; Match this to your Arma 3 key bindings.
 global ADS_MODE := "hold"
 
-; Delay after releasing RMB (milliseconds).
+; Delay after releasing RMB (milliseconds). Must be >= 0.
 global RESTORE_DELAY_MS := 600
 
-; Delay after completion of the first keypress.
+; Delay after completion of the first keypress (milliseconds). Must be >= 0.
 global RESTORE_GAP_AFTER_FIRST_MS := 150
 
-; Synthetic key hold duration.
+; Synthetic key hold duration (milliseconds). Must be >= 0.
 global KEY_PRESS_DURATION_MS := 25
 
-; Status tooltip duration.
+; Status tooltip duration (milliseconds). Must be > 0.
 global STATUS_DURATION_MS := 1200
 
 
 ; ================= INITIALIZATION ========================
 
+; v2.0 uses a function call instead of the removed #InstallMouseHook directive.
+InstallMouseHook()
+
 SendMode "Event"
 SetKeyDelay -1, KEY_PRESS_DURATION_MS
+
+; Normalize and validate configuration before registering runtime state.
+ADS_MODE := StrLower(Trim(ADS_MODE))
+ValidateConfig()
 
 global RestoreEnabled := true
 global RestoreToken := 0
 
-; Active timer references.
+; Active one-shot timer closure references.
 global FirstRestoreTimer := 0
 global SecondRestoreTimer := 0
 
@@ -62,12 +65,12 @@ global RButtonStartedInGame := false
 ; Used only in TOGGLE mode.
 global ToggleAdsActive := false
 
-if (ADS_MODE != "hold" && ADS_MODE != "toggle")
-    throw Error("ADS_MODE must be 'hold' or 'toggle'.")
+; Ensure timers and tooltips are released cleanly on exit/reload.
+OnExit(CleanupOnExit)
 
 
 ; ==========================================================
-; F10 - ENABLE / DISABLE AUTOMATION
+; F10 / F11 - AUTOMATION CONTROLS (ARMA 3 ONLY)
 ; ==========================================================
 
 #HotIf IsArmaActive()
@@ -76,27 +79,17 @@ F10:: {
     global RestoreEnabled
 
     Critical "On"
-
     RestoreEnabled := !RestoreEnabled
-
-    ; Invalidate and cancel all pending restoration.
     CancelPendingRestoration()
+    Critical "Off"
 
-    ShowStatus(
-        "FOV Automation: "
-        (RestoreEnabled ? "ON" : "OFF")
-    )
+    ShowStatus("FOV Automation: " . (RestoreEnabled ? "ON" : "OFF"))
 }
-
-
-; ==========================================================
-; F11 - CANCEL PENDING RESTORATION
-; ==========================================================
 
 F11:: {
     Critical "On"
-
     CancelPendingRestoration()
+    Critical "Off"
 
     ShowStatus("Pending restoration cancelled")
 }
@@ -105,23 +98,23 @@ F11:: {
 
 
 ; ==========================================================
-; RMB INPUT
+; RMB INPUT (GLOBAL, PASSTHROUGH, MODIFIER-AGNOSTIC)
 ; ==========================================================
 ;
-; The tilde (~) ensures RMB is passed through.
+; The tilde (~) passes RMB through to Arma 3.
+; The wildcard (*) ensures presses and releases are tracked
+; even while Shift (sprint), Ctrl (crouch), or Alt (free look)
+; are held, preventing missed restorations and stuck state.
 ;
-; These hotkeys are intentionally global so a release
-; outside the game cannot leave stale input state behind.
-;
-; No synthetic input is sent outside Arma 3.
+; No synthetic input is ever sent outside Arma 3.
 ;
 ; ==========================================================
 
-~RButton:: {
+*~RButton:: {
     HandleRButtonDown()
 }
 
-~RButton Up:: {
+*~RButton Up:: {
     HandleRButtonUp()
 }
 
@@ -138,11 +131,10 @@ HandleRButtonDown() {
     ; Record where this physical press began.
     RButtonStartedInGame := IsArmaActive()
 
-    ; Immediately invalidate previous restoration.
+    ; Immediately invalidate any pending restoration sequence.
     CancelPendingRestoration()
 
-    ; A mouse click outside the game invalidates our
-    ; tracked toggle state.
+    ; A mouse click outside the game resets tracked toggle state.
     if (!RButtonStartedInGame && ADS_MODE = "toggle")
         ToggleAdsActive := false
 }
@@ -158,30 +150,24 @@ HandleRButtonUp() {
 
     Critical "On"
 
-    ; Ignore releases whose corresponding press did not
-    ; begin inside Arma 3.
-    if !RButtonStartedInGame {
+    ; Ignore releases whose corresponding press did not begin inside Arma 3.
+    if !RButtonStartedInGame
         return
-    }
 
     RButtonStartedInGame := false
 
-    ; Never schedule restoration outside Arma.
+    ; Never schedule restoration if focus left Arma 3 before release.
     if !IsArmaActive() {
         CancelPendingRestoration()
-
         if (ADS_MODE = "toggle")
             ToggleAdsActive := false
-
         return
     }
 
     ; Handle click-to-toggle ADS.
     if (ADS_MODE = "toggle") {
-
         ToggleAdsActive := !ToggleAdsActive
-
-        ; ADS has just been activated.
+        ; ADS was just activated; do not zoom out yet.
         if ToggleAdsActive
             return
     }
@@ -206,35 +192,29 @@ ScheduleRestore() {
 
     Critical "On"
 
-    ; Validate before scheduling.
+    ; Validate all preconditions before scheduling.
     if !RestoreEnabled
         return
-
     if !IsArmaActive()
         return
-
     if RButtonStartedInGame
         return
-
     if GetKeyState("RButton", "P")
         return
-
     if (ADS_MODE = "toggle" && ToggleAdsActive)
         return
 
-    ; Clear any previous restoration sequence.
+    ; Clear any previous restoration sequence and advance token.
     CancelPendingRestoration()
 
-    ; Capture the current generation token.
+    ; Capture the current generation token for this sequence.
     token := RestoreToken
 
-    ; Schedule the first restoration press.
-    FirstRestoreTimer := () => RestoreFirstPress(token)
+    ; Guard against 0 ms delay producing immediate synchronous behavior edge cases.
+    delay := RESTORE_DELAY_MS > 0 ? -RESTORE_DELAY_MS : -1
 
-    SetTimer(
-        FirstRestoreTimer,
-        -RESTORE_DELAY_MS
-    )
+    FirstRestoreTimer := () => RestoreFirstPress(token)
+    SetTimer(FirstRestoreTimer, delay)
 }
 
 
@@ -248,26 +228,25 @@ RestoreFirstPress(token) {
 
     Critical "On"
 
+    ; Release closure reference immediately on entry.
     FirstRestoreTimer := 0
 
-    ; Validate immediately before injection.
+    ; Validate immediately before synthetic key injection.
     if !CanRestore(token)
         return
 
-    ; First zoom-out press.
+    ; Send plain NumpadSub (intentionally without {Blind} so Arma 3
+    ; receives the un-modified zoom-out key binding).
     SendEvent "{NumpadSub}"
 
-    ; Revalidate after the first press.
+    ; Revalidate after the first press completes (checks token and physical RMB).
     if !CanRestore(token)
         return
 
-    ; Schedule second press independently.
-    SecondRestoreTimer := () => RestoreSecondPress(token)
+    gap := RESTORE_GAP_AFTER_FIRST_MS > 0 ? -RESTORE_GAP_AFTER_FIRST_MS : -1
 
-    SetTimer(
-        SecondRestoreTimer,
-        -RESTORE_GAP_AFTER_FIRST_MS
-    )
+    SecondRestoreTimer := () => RestoreSecondPress(token)
+    SetTimer(SecondRestoreTimer, gap)
 }
 
 
@@ -280,13 +259,13 @@ RestoreSecondPress(token) {
 
     Critical "On"
 
+    ; Release closure reference immediately on entry.
     SecondRestoreTimer := 0
 
-    ; Final validation.
+    ; Final validation before second zoom-out press.
     if !CanRestore(token)
         return
 
-    ; Second zoom-out press.
     SendEvent "{NumpadSub}"
 }
 
@@ -300,25 +279,16 @@ CanRestore(token) {
     global ADS_MODE, ToggleAdsActive
     global RButtonStartedInGame
 
-    ; Reject obsolete callbacks.
     if (token != RestoreToken)
         return false
-
     if !RestoreEnabled
         return false
-
-    ; Game must remain active.
     if !IsArmaActive()
         return false
-
-    ; Never restore during physical RMB input.
     if RButtonStartedInGame
         return false
-
     if GetKeyState("RButton", "P")
         return false
-
-    ; Never restore while tracked toggle ADS is active.
     if (ADS_MODE = "toggle" && ToggleAdsActive)
         return false
 
@@ -339,16 +309,40 @@ CancelPendingRestoration() {
     ; Invalidate every previously captured token.
     RestoreToken += 1
 
-    ; Stop the first timer if it still exists.
     if IsObject(FirstRestoreTimer)
         SetTimer(FirstRestoreTimer, 0)
 
-    ; Stop the second timer if it still exists.
     if IsObject(SecondRestoreTimer)
         SetTimer(SecondRestoreTimer, 0)
 
     FirstRestoreTimer := 0
     SecondRestoreTimer := 0
+}
+
+
+; ==========================================================
+; CONFIGURATION VALIDATION
+; ==========================================================
+
+ValidateConfig() {
+    global ADS_MODE
+    global RESTORE_DELAY_MS, RESTORE_GAP_AFTER_FIRST_MS
+    global KEY_PRESS_DURATION_MS, STATUS_DURATION_MS
+
+    if (ADS_MODE != "hold" && ADS_MODE != "toggle")
+        throw ValueError("ADS_MODE must be 'hold' or 'toggle'.", -1, ADS_MODE)
+
+    if (!IsInteger(RESTORE_DELAY_MS) || RESTORE_DELAY_MS < 0)
+        throw ValueError("RESTORE_DELAY_MS must be a non-negative integer.", -1, RESTORE_DELAY_MS)
+
+    if (!IsInteger(RESTORE_GAP_AFTER_FIRST_MS) || RESTORE_GAP_AFTER_FIRST_MS < 0)
+        throw ValueError("RESTORE_GAP_AFTER_FIRST_MS must be a non-negative integer.", -1, RESTORE_GAP_AFTER_FIRST_MS)
+
+    if (!IsInteger(KEY_PRESS_DURATION_MS) || KEY_PRESS_DURATION_MS < 0)
+        throw ValueError("KEY_PRESS_DURATION_MS must be a non-negative integer.", -1, KEY_PRESS_DURATION_MS)
+
+    if (!IsInteger(STATUS_DURATION_MS) || STATUS_DURATION_MS <= 0)
+        throw ValueError("STATUS_DURATION_MS must be a positive integer.", -1, STATUS_DURATION_MS)
 }
 
 
@@ -370,16 +364,21 @@ ShowStatus(message) {
     global STATUS_DURATION_MS
 
     ToolTip(message)
-
-    SetTimer(ClearToolTip, 0)
-
-    SetTimer(
-        ClearToolTip,
-        -STATUS_DURATION_MS
-    )
+    SetTimer(ClearToolTip, -STATUS_DURATION_MS)
 }
 
 
 ClearToolTip() {
+    ToolTip()
+}
+
+
+; ==========================================================
+; EXIT CLEANUP
+; ==========================================================
+
+CleanupOnExit(ExitReason, ExitCode) {
+    CancelPendingRestoration()
+    SetTimer(ClearToolTip, 0)
     ToolTip()
 }
